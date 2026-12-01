@@ -477,7 +477,7 @@ dependencies = [
 
 [[package]]
 name = "cipherkeys"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -497,7 +497,7 @@ dependencies = [
 
 [[package]]
 name = "cipherkeys-core"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "aes-gcm",
  "argon2",

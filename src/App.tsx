@@ -18,12 +18,12 @@ export default function App() {
   };
 
   return (
-    <div className="h-[100dvh] w-screen overflow-hidden bg-[#060913]">
+    <div className="h-full w-full overflow-hidden bg-[#060913]">
       <CipherKeysApp
         isActive
         standalone
         logoSrc="/keys-logo.png"
-        appVersion="1.0.0"
+        appVersion="1.0.1"
         uiLayout={uiLayout}
         uiLayoutChoice={uiLayout}
         hubUiLayout={uiLayout}

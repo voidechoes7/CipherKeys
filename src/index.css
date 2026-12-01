@@ -1,8 +1,13 @@
 @import "tailwindcss";
 
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
 html,
-body,
-#root {
+body {
   height: 100%;
   width: 100%;
   margin: 0;
@@ -10,6 +15,12 @@ body,
   background-color: #060913;
   color: #f1f5f9;
   overflow: hidden;
+}
+
+#root {
+  height: 100%;
+  width: 100%;
   padding-top: env(safe-area-inset-top);
   padding-bottom: env(safe-area-inset-bottom);
+  overflow: hidden;
 }

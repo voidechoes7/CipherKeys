@@ -1,7 +1,7 @@
 {
   "name": "cipherkeys",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.0.1",
   "type": "module",
   "description": "CipherKeys — Standalone Zero-Knowledge 2FA TOTP/HOTP/Steam Authenticator",
   "scripts": {
