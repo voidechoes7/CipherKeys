@@ -1,0 +1,32 @@
+[package]
+name = "cipherkeys"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "CipherKeys — Standalone Zero-Knowledge 2FA TOTP/HOTP/Steam Authenticator (Argon2id + XChaCha20-Poly1305 + Travel Mode)"
+
+[lib]
+name = "cipherkeys_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+base64.workspace = true
+chrono.workspace = true
+cipherkeys-core = { path = "../crates/cipherkeys-core" }
+dirs = "5"
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = [] }
+tauri-plugin-clipboard-manager = "2"
+tauri-plugin-dialog = "2"
+tokio = { version = "1", features = ["sync", "time", "rt-multi-thread", "macros"] }
+uuid.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+tauri-plugin-biometric = "2"

@@ -1,0 +1,9 @@
+{
+  "identifier": "mobile-biometric",
+  "description": "Native OS biometric authentication for CipherKeys",
+  "platforms": ["android", "iOS"],
+  "windows": ["main"],
+  "permissions": [
+    "biometric:default"
+  ]
+}
