@@ -23,7 +23,7 @@ export default function App() {
         isActive
         standalone
         logoSrc="/keys-logo.png"
-        appVersion="1.0.1"
+        appVersion="1.0.2"
         uiLayout={uiLayout}
         uiLayoutChoice={uiLayout}
         hubUiLayout={uiLayout}
