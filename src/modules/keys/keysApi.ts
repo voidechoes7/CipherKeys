@@ -356,6 +356,78 @@ export async function pickBackupOrVaultFile(allowIosNative = true): Promise<stri
   return typeof selected === "string" ? selected : null;
 }
 
+/**
+ * Picks a destination FOLDER where a new `.ckeys` vault file will be created,
+ * returning the full target file path `<folder>/<cleanFileName>`.
+ * Works on iOS (`cipherone_pick_ios_folder`), Android (`CipherPassAndroid.pickNativeFolder`),
+ * and Desktop (`@tauri-apps/plugin-dialog` directory mode).
+ */
+export async function pickVaultFolder(
+  defaultFileName: string,
+  allowIosNative = true
+): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const rawName = (defaultFileName || "CipherKeys_Vault")
+    .trim()
+    .replace(/[/\\:*?"<>|]/g, "_")
+    .replace(/\s+/g, "_")
+    .slice(0, 80);
+  const cleanName = rawName.toLowerCase().endsWith(".ckeys")
+    ? rawName
+    : `${rawName || "CipherKeys_Vault"}.ckeys`;
+
+  const isIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent);
+  const isAndroid = /Android/i.test(navigator.userAgent);
+
+  if (isIOS && allowIosNative) {
+    try {
+      const folder = await invoke<string | null>("cipherone_pick_ios_folder");
+      if (!folder) return null;
+      return `${folder.replace(/\/+$/, "")}/${cleanName}`;
+    } catch {
+      // Fallback below
+    }
+  }
+
+  if (isAndroid) {
+    const bridge = (
+      window as unknown as {
+        CipherPassAndroid?: { pickNativeFolder?: (name: string) => boolean };
+      }
+    ).CipherPassAndroid;
+    if (bridge?.pickNativeFolder) {
+      return await new Promise<string | null>((resolve, reject) => {
+        const onPicked = (ev: Event) => {
+          window.removeEventListener("cipherpass-native-folder-picked", onPicked);
+          const detail = (ev as CustomEvent<{ path?: string | null; error?: string | null }>).detail;
+          if (detail?.error) {
+            reject(new Error(detail.error));
+          } else {
+            resolve(detail?.path ?? null);
+          }
+        };
+        window.addEventListener("cipherpass-native-folder-picked", onPicked, { once: true });
+        const launched = bridge.pickNativeFolder?.(cleanName);
+        if (!launched) {
+          window.removeEventListener("cipherpass-native-folder-picked", onPicked);
+          resolve(null);
+        }
+      });
+    }
+  }
+
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const selected = await open({
+    multiple: false,
+    directory: true,
+  });
+  if (typeof selected === "string" && selected.trim()) {
+    const sep = selected.includes("\\") ? "\\" : "/";
+    return `${selected.replace(/[\\/]+$/, "")}${sep}${cleanName}`;
+  }
+  return null;
+}
+
 export async function pickSaveBackupPath(defaultFileName: string): Promise<string | null> {
   if (!isTauriRuntime()) return null;
   const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);

@@ -65,6 +65,7 @@ import {
   keysVerifyBackupFile,
   pickBackupOrVaultFile,
   pickSaveBackupPath,
+  pickVaultFolder,
   saveBackupToAndroidSaf,
   type BackupVerificationReport,
   type KdfProfile,
@@ -253,6 +254,16 @@ export const CipherKeysApp: React.FC<CipherKeysAppProps> = ({
   const [verifyPass, setVerifyPass] = useState("");
   const [verifyReport, setVerifyReport] = useState<BackupVerificationReport | null>(null);
 
+  // Direct Pre-Unlock / Create Aegis / 2FAS / .ckeys Import state
+  const [preImportOpen, setPreImportOpen] = useState(false);
+  const [preImportFileName, setPreImportFileName] = useState("");
+  const [preImportBytesB64, setPreImportBytesB64] = useState<string | null>(null);
+  const [preImportBackupPass, setPreImportBackupPass] = useState("");
+  const [preImportMasterPass, setPreImportMasterPass] = useState("");
+  const [preImportMasterConfirm, setPreImportMasterConfirm] = useState("");
+  const [preImportSamePass, setPreImportSamePass] = useState(true);
+  const [preImportMarkTravel, setPreImportMarkTravel] = useState(false);
+
   // Rotate passphrase state
   const [curPassRotate, setCurPassRotate] = useState("");
   const [newPassRotate, setNewPassRotate] = useState("");
@@ -261,6 +272,7 @@ export const CipherKeysApp: React.FC<CipherKeysAppProps> = ({
   const qrFileInputRef = useRef<HTMLInputElement | null>(null);
   const importFileInputRef = useRef<HTMLInputElement | null>(null);
   const verifyFileInputRef = useRef<HTMLInputElement | null>(null);
+  const preImportFileInputRef = useRef<HTMLInputElement | null>(null);
   const clipTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const hwKeystoreAvailable = useMemo(() => isAndroidKeystoreAvailable(), []);
 
@@ -459,17 +471,157 @@ export const CipherKeysApp: React.FC<CipherKeysAppProps> = ({
     }
   };
 
+  const handleResetVaultPath = async () => {
+    setError(null);
+    setCustomVaultPath("");
+    await refreshStatus("");
+    flashNotice("Ubicación restablecida al almacenamiento interno seguro.");
+  };
+
   const handleOpenOtherVaultFile = async () => {
     setError(null);
     try {
       const picked = await pickBackupOrVaultFile(!standalone);
       if (!picked) return;
+      // Validate before keeping the path so a cancelled/invalid path never gets stuck
+      const st = await keysVaultStatus(picked);
+      if (!st.vault_exists) {
+        setCustomVaultPath("");
+        await refreshStatus("");
+        setError(
+          "El archivo seleccionado no existe o no es accesible. Se mantuvo la ubicación predeterminada."
+        );
+        return;
+      }
       setCustomVaultPath(picked);
-      await refreshStatus(picked);
+      setStatus(st);
       setAuthMode("unlock");
       flashNotice("Archivo .ckeys seleccionado. Ingresa su frase maestra para abrirlo.");
     } catch (err) {
+      setCustomVaultPath("");
+      void refreshStatus("");
       setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handlePickCreateFolder = async () => {
+    setError(null);
+    try {
+      const targetPath = await pickVaultFolder(vaultName || "CipherKeys_Vault", !standalone);
+      if (!targetPath) return;
+      setCustomVaultPath(targetPath);
+      await refreshStatus(targetPath);
+      setAuthMode("create");
+      flashNotice(
+        `Carpeta seleccionada. Tu bóveda se guardará como ${targetPath.split(/[\\/]/).pop()}.`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handlePreImportFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    setError(null);
+    try {
+      const b64 = await fileToBase64(file);
+      setPreImportBytesB64(b64);
+      setPreImportFileName(file.name);
+      flashNotice(`Backup cargado: ${file.name} (${Math.max(1, Math.round(file.size / 1024))} KB).`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handlePreUnlockDirectImport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    if (!preImportBytesB64) {
+      setError("Primero selecciona tu archivo de backup (.json de Aegis/2FAS o .ckeys).");
+      return;
+    }
+
+    const willCreateNewVault = authMode === "create" || !status?.vault_exists;
+    const effectiveMasterPass = willCreateNewVault
+      ? preImportSamePass
+        ? preImportBackupPass
+        : preImportMasterPass
+      : preImportMasterPass;
+
+    if (effectiveMasterPass.length < 8) {
+      setError(
+        willCreateNewVault
+          ? "La frase maestra para la bóveda debe tener al menos 8 caracteres."
+          : "Ingresa tu frase maestra actual (mínimo 8 caracteres) para desbloquear e importar."
+      );
+      return;
+    }
+    if (willCreateNewVault && !preImportSamePass && effectiveMasterPass !== preImportMasterConfirm) {
+      setError("Las frases maestras no coinciden.");
+      return;
+    }
+
+    setBusy(true);
+    try {
+      if (willCreateNewVault) {
+        const pepper = bindHardwareKeystore ? getAndroidHardwarePepper() : null;
+        await keysCreateVault({
+          path: customVaultPath || null,
+          name: vaultName || "CipherKeys 2FA",
+          passphrase: effectiveMasterPass,
+          profile: kdfProfile,
+          devicePepperB64: pepper,
+        });
+      } else {
+        const pepper = status?.device_bound ? getAndroidHardwarePepper() : null;
+        await keysUnlockVault({
+          path: customVaultPath || null,
+          passphrase: effectiveMasterPass,
+          devicePepperB64: pepper,
+        });
+      }
+
+      const pepperForImport = hwKeystoreAvailable ? getAndroidHardwarePepper() : null;
+      const summary = await keysImportBytes({
+        bytesB64: preImportBytesB64,
+        passphrase: preImportBackupPass || null,
+        devicePepperB64: pepperForImport,
+        markTravel: preImportMarkTravel,
+      });
+
+      const refreshed = await keysVaultStatus(customVaultPath || undefined);
+      setStatus(refreshed);
+      onUnlockedChange?.(true);
+      await refreshCodes();
+
+      setPreImportOpen(false);
+      setPreImportBytesB64(null);
+      setPreImportFileName("");
+      setPreImportBackupPass("");
+      setPreImportMasterPass("");
+      setPreImportMasterConfirm("");
+      setPassphrase("");
+      setConfirmPassphrase("");
+
+      flashNotice(
+        `Importación completada (${summary.source_format}): ${summary.imported} códigos importados${
+          summary.skipped > 0 ? `, ${summary.skipped} omitidos` : ""
+        }.`
+      );
+    } catch (err) {
+      // If we just created an empty vault and the backup password was wrong, lock it so user can retry cleanly
+      if (willCreateNewVault) {
+        try {
+          await keysLockVault();
+        } catch {
+          // ignore
+        }
+      }
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -846,6 +998,10 @@ export const CipherKeysApp: React.FC<CipherKeysAppProps> = ({
                 onClick={() => {
                   setAuthMode("unlock");
                   setError(null);
+                  if (customVaultPath && !status?.vault_exists) {
+                    setCustomVaultPath("");
+                    void refreshStatus("");
+                  }
                 }}
                 className={`h-10 rounded-lg text-xs font-bold transition ${
                   authMode === "unlock"
@@ -860,6 +1016,10 @@ export const CipherKeysApp: React.FC<CipherKeysAppProps> = ({
                 onClick={() => {
                   setAuthMode("create");
                   setError(null);
+                  if (customVaultPath) {
+                    setCustomVaultPath("");
+                    void refreshStatus("");
+                  }
                 }}
                 className={`h-10 rounded-lg text-xs font-bold transition ${
                   authMode === "create"
@@ -878,20 +1038,50 @@ export const CipherKeysApp: React.FC<CipherKeysAppProps> = ({
                     {status.vault_path.split(/[\\/]/).pop()}
                   </div>
                   <div className="text-[10px] text-slate-500">
-                    {status.vault_exists
-                      ? `${status.kdf_summary ?? "Argon2id"}${status.device_bound ? " · HW Keystore" : ""}`
-                      : "Aún no existe — crea tu bóveda cifrada"}
+                    {customVaultPath
+                      ? authMode === "create"
+                        ? "Carpeta personalizada seleccionada"
+                        : status.vault_exists
+                          ? `${status.kdf_summary ?? "Argon2id"}${status.device_bound ? " · HW Keystore" : ""}`
+                          : "Ruta personalizada"
+                      : status.vault_exists
+                        ? `${status.kdf_summary ?? "Argon2id"}${status.device_bound ? " · HW Keystore" : ""}`
+                        : "Almacenamiento interno seguro (predeterminado)"}
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => void handleOpenOtherVaultFile()}
-                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-cyan-400/35 bg-cyan-500/10 px-2.5 py-1.5 text-[11px] font-semibold text-cyan-300 hover:bg-cyan-500/20"
-                  title="Cargar otro archivo .ckeys (ej. Bóveda de Viaje)"
-                >
-                  <FolderOpen className="h-3.5 w-3.5" />
-                  <span>Otro .ckeys</span>
-                </button>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {customVaultPath && (
+                    <button
+                      type="button"
+                      onClick={() => void handleResetVaultPath()}
+                      className="inline-flex items-center justify-center rounded-lg border border-white/15 bg-white/5 p-1.5 text-slate-400 hover:text-white"
+                      title="Volver a la ubicación predeterminada"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                  {authMode === "create" ? (
+                    <button
+                      type="button"
+                      onClick={() => void handlePickCreateFolder()}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-fuchsia-400/35 bg-fuchsia-500/10 px-2.5 py-1.5 text-[11px] font-semibold text-fuchsia-300 hover:bg-fuchsia-500/20"
+                      title="Elegir carpeta donde guardar tu nueva bóveda .ckeys"
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" />
+                      <span>Elegir Carpeta</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenOtherVaultFile()}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-cyan-400/35 bg-cyan-500/10 px-2.5 py-1.5 text-[11px] font-semibold text-cyan-300 hover:bg-cyan-500/20"
+                      title="Cargar otro archivo .ckeys existente (ej. Bóveda de Viaje)"
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" />
+                      <span>Otro .ckeys</span>
+                    </button>
+                  )}
+                </div>
               </div>
             )}
 
@@ -1052,12 +1242,146 @@ export const CipherKeysApp: React.FC<CipherKeysAppProps> = ({
               )}
             </form>
 
-            {/* Pre-Trip Dry-Run Backup Verifier available even when locked */}
-            <div className="mt-4 border-t border-white/10 pt-3">
+            {/* Direct Aegis / 2FAS / .ckeys Encrypted Backup Import right on the initial screen */}
+            <div className="mt-4 space-y-2.5 border-t border-white/10 pt-3">
+              <button
+                type="button"
+                onClick={() => {
+                  setPreImportOpen((v) => !v);
+                  setVerifyOpen(false);
+                  setError(null);
+                }}
+                className="flex w-full items-center justify-center gap-2 rounded-xl border border-fuchsia-400/35 bg-fuchsia-500/10 px-3 py-2.5 text-xs font-bold text-fuchsia-200 transition hover:border-fuchsia-400/60 hover:bg-fuchsia-500/20"
+              >
+                <Upload className="h-4 w-4 text-fuchsia-300" />
+                <span>Importar Aegis / 2FAS / Backup (.json / .ckeys)</span>
+              </button>
+
+              {preImportOpen && (
+                <form
+                  onSubmit={(e) => void handlePreUnlockDirectImport(e)}
+                  className="space-y-2.5 rounded-xl border border-fuchsia-500/30 bg-slate-950/75 p-3"
+                >
+                  <input
+                    ref={preImportFileInputRef}
+                    type="file"
+                    accept=".json,.2fas,.ckeys,.txt,application/json,text/plain,*/*"
+                    className="hidden"
+                    onChange={(e) => void handlePreImportFileSelected(e)}
+                  />
+                  <div className="text-[11px] font-semibold text-fuchsia-200">
+                    {authMode === "create" || !status?.vault_exists
+                      ? "Crea tu bóveda e importa tu backup cifrado en 1 solo paso"
+                      : "Desbloquea e importa códigos directamente a tu bóveda"}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => preImportFileInputRef.current?.click()}
+                    className="flex h-10 w-full items-center justify-center gap-2 rounded-lg border border-dashed border-fuchsia-400/45 bg-fuchsia-500/10 px-3 text-xs font-semibold text-fuchsia-200 hover:bg-fuchsia-500/20"
+                  >
+                    <FolderOpen className="h-4 w-4" />
+                    <span className="truncate">
+                      {preImportFileName
+                        ? `Archivo: ${preImportFileName}`
+                        : "Seleccionar archivo Aegis / 2FAS / .ckeys"}
+                    </span>
+                  </button>
+
+                  <div>
+                    <label className="mb-1 block text-[10px] font-semibold text-slate-300">
+                      Contraseña del archivo de backup (si está cifrado)
+                    </label>
+                    <input
+                      type="password"
+                      value={preImportBackupPass}
+                      onChange={(e) => setPreImportBackupPass(e.target.value)}
+                      placeholder="Contraseña del backup Aegis / 2FAS / .ckeys"
+                      autoComplete="off"
+                      className="h-10 w-full rounded-lg border border-white/15 bg-slate-900 px-3 text-xs text-white outline-none focus:border-fuchsia-400"
+                    />
+                  </div>
+
+                  {authMode === "create" || !status?.vault_exists ? (
+                    <>
+                      <label className="flex cursor-pointer items-center gap-2 text-[11px] text-slate-300">
+                        <input
+                          type="checkbox"
+                          checked={preImportSamePass}
+                          onChange={(e) => setPreImportSamePass(e.target.checked)}
+                          className="accent-fuchsia-400"
+                        />
+                        <span>Usar la misma contraseña del backup como Frase Maestra</span>
+                      </label>
+                      {!preImportSamePass && (
+                        <div className="space-y-2">
+                          <input
+                            type="password"
+                            value={preImportMasterPass}
+                            onChange={(e) => setPreImportMasterPass(e.target.value)}
+                            placeholder="Nueva Frase Maestra CipherKeys (mín. 8 chars)"
+                            autoComplete="off"
+                            className="h-10 w-full rounded-lg border border-white/15 bg-slate-900 px-3 text-xs text-white outline-none focus:border-cyan-400"
+                          />
+                          <input
+                            type="password"
+                            value={preImportMasterConfirm}
+                            onChange={(e) => setPreImportMasterConfirm(e.target.value)}
+                            placeholder="Confirmar Frase Maestra"
+                            autoComplete="off"
+                            className="h-10 w-full rounded-lg border border-white/15 bg-slate-900 px-3 text-xs text-white outline-none focus:border-cyan-400"
+                          />
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <div>
+                      <label className="mb-1 block text-[10px] font-semibold text-slate-300">
+                        Frase Maestra de tu bóveda CipherKeys actual
+                      </label>
+                      <input
+                        type="password"
+                        value={preImportMasterPass}
+                        onChange={(e) => setPreImportMasterPass(e.target.value)}
+                        placeholder="Tu frase maestra actual"
+                        autoComplete="off"
+                        className="h-10 w-full rounded-lg border border-white/15 bg-slate-900 px-3 text-xs text-white outline-none focus:border-cyan-400"
+                      />
+                    </div>
+                  )}
+
+                  <label className="flex cursor-pointer items-center gap-2 text-[11px] text-slate-300">
+                    <input
+                      type="checkbox"
+                      checked={preImportMarkTravel}
+                      onChange={(e) => setPreImportMarkTravel(e.target.checked)}
+                      className="accent-cyan-400"
+                    />
+                    <span>Marcar los códigos importados para Modo Viaje</span>
+                  </label>
+
+                  <button
+                    type="submit"
+                    disabled={busy || !preImportBytesB64}
+                    className="inline-flex h-10 w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-fuchsia-600 to-cyan-500 px-3 text-xs font-extrabold text-white shadow transition hover:brightness-110 disabled:opacity-45"
+                  >
+                    <Upload className="h-4 w-4" />
+                    <span>
+                      {busy
+                        ? "Importando y cifrando…"
+                        : authMode === "create" || !status?.vault_exists
+                          ? "Crear Bóveda e Importar Ahora"
+                          : "Desbloquear e Importar Ahora"}
+                    </span>
+                  </button>
+                </form>
+              )}
+
+              {/* Pre-Trip Dry-Run Backup Verifier available even when locked */}
               <button
                 type="button"
                 onClick={() => {
                   setVerifyOpen((v) => !v);
+                  setPreImportOpen(false);
                   setError(null);
                 }}
                 className="flex w-full items-center justify-center gap-2 rounded-xl border border-white/12 bg-white/5 px-3 py-2.5 text-xs font-semibold text-cyan-300 transition hover:border-cyan-400/40 hover:bg-cyan-500/10"
