@@ -1,4 +1,5 @@
 import React, { useState } from "react";
+import pkg from "../package.json";
 import { CipherKeysApp } from "./modules/keys/CipherKeysApp";
 import {
   isValidUiLayout,
@@ -23,7 +24,7 @@ export default function App() {
         isActive
         standalone
         logoSrc="/keys-logo.png"
-        appVersion="1.0.2"
+        appVersion={pkg.version}
         uiLayout={uiLayout}
         uiLayoutChoice={uiLayout}
         hubUiLayout={uiLayout}

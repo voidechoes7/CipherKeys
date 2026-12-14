@@ -63,6 +63,7 @@ import {
   keysVaultStatus,
   keysVerifyBackupBytes,
   keysVerifyBackupFile,
+  notifyWebFileInputOpening,
   pickBackupOrVaultFile,
   pickSaveBackupPath,
   pickVaultFolder,
@@ -177,7 +178,7 @@ export const CipherKeysApp: React.FC<CipherKeysAppProps> = ({
   lockSignal = 0,
   standalone = false,
   logoSrc = "/keys-logo.png",
-  appVersion = "1.7.0",
+  appVersion = "1.8.3",
   onUnlockedChange,
   biometricGateEnabled = false,
   biometricLabel = "Face ID",
@@ -274,6 +275,7 @@ export const CipherKeysApp: React.FC<CipherKeysAppProps> = ({
   const verifyFileInputRef = useRef<HTMLInputElement | null>(null);
   const preImportFileInputRef = useRef<HTMLInputElement | null>(null);
   const clipTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const hasInitializedModeRef = useRef(false);
   const hwKeystoreAvailable = useMemo(() => isAndroidKeystoreAvailable(), []);
 
   const isTouch = uiLayout === "touch-bento";
@@ -286,16 +288,17 @@ export const CipherKeysApp: React.FC<CipherKeysAppProps> = ({
   }, []);
 
   const refreshStatus = useCallback(
-    async (pathOverride?: string) => {
+    async (pathOverride?: string, preserveAuthMode = false) => {
       if (!isTauriRuntime()) return;
       try {
-        const st = await keysVaultStatus(pathOverride ?? (customVaultPath || undefined));
+        const effectivePath =
+          pathOverride !== undefined ? pathOverride || undefined : customVaultPath || undefined;
+        const st = await keysVaultStatus(effectivePath);
         setStatus(st);
         onUnlockedChange?.(st.unlocked);
-        if (!st.unlocked && !st.vault_exists) {
-          setAuthMode("create");
-        } else if (!st.unlocked && st.vault_exists) {
-          setAuthMode("unlock");
+        if (!preserveAuthMode && !st.unlocked && !hasInitializedModeRef.current) {
+          hasInitializedModeRef.current = true;
+          setAuthMode(st.vault_exists ? "unlock" : "create");
         }
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
@@ -311,12 +314,12 @@ export const CipherKeysApp: React.FC<CipherKeysAppProps> = ({
       setEntries(list);
     } catch {
       // Vault may have auto-locked
-      void refreshStatus();
+      void refreshStatus(undefined, true);
     }
   }, [travelOnly, search, refreshStatus]);
 
   useEffect(() => {
-    void refreshStatus();
+    void refreshStatus(undefined, hasInitializedModeRef.current);
   }, [refreshStatus]);
 
   // Global lock signal from CipherOne Master Hub
@@ -509,12 +512,17 @@ export const CipherKeysApp: React.FC<CipherKeysAppProps> = ({
     try {
       const targetPath = await pickVaultFolder(vaultName || "CipherKeys_Vault", !standalone);
       if (!targetPath) return;
-      setCustomVaultPath(targetPath);
-      await refreshStatus(targetPath);
+      hasInitializedModeRef.current = true;
       setAuthMode("create");
-      flashNotice(
-        `Carpeta seleccionada. Tu bóveda se guardará como ${targetPath.split(/[\\/]/).pop()}.`
-      );
+      setCustomVaultPath(targetPath);
+      await refreshStatus(targetPath, true);
+      let displayName = targetPath.split(/[\\/]/).pop() || "CipherKeys_Vault.ckeys";
+      try {
+        displayName = decodeURIComponent(displayName).split(/[\\/:]/).pop() || displayName;
+      } catch {
+        // keep raw
+      }
+      flashNotice(`Carpeta seleccionada. Tu nueva bóveda se guardará como ${displayName}.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -811,6 +819,7 @@ export const CipherKeysApp: React.FC<CipherKeysAppProps> = ({
 
   const handleImportFileFlow = () => {
     setError(null);
+    notifyWebFileInputOpening();
     importFileInputRef.current?.click();
   };
 
@@ -1035,7 +1044,14 @@ export const CipherKeysApp: React.FC<CipherKeysAppProps> = ({
               <div className="mb-3 flex items-center justify-between gap-2 rounded-xl border border-white/10 bg-slate-950/60 px-3 py-2 text-[11px]">
                 <div className="min-w-0">
                   <div className="truncate font-mono text-slate-300">
-                    {status.vault_path.split(/[\\/]/).pop()}
+                    {(() => {
+                      const raw = status.vault_path.split(/[\\/]/).pop() || status.vault_path;
+                      try {
+                        return decodeURIComponent(raw).split(/[\\/:]/).pop() || raw;
+                      } catch {
+                        return raw;
+                      }
+                    })()}
                   </div>
                   <div className="text-[10px] text-slate-500">
                     {customVaultPath
@@ -1276,7 +1292,10 @@ export const CipherKeysApp: React.FC<CipherKeysAppProps> = ({
                   </div>
                   <button
                     type="button"
-                    onClick={() => preImportFileInputRef.current?.click()}
+                    onClick={() => {
+                      notifyWebFileInputOpening();
+                      preImportFileInputRef.current?.click();
+                    }}
                     className="flex h-10 w-full items-center justify-center gap-2 rounded-lg border border-dashed border-fuchsia-400/45 bg-fuchsia-500/10 px-3 text-xs font-semibold text-fuchsia-200 hover:bg-fuchsia-500/20"
                   >
                     <FolderOpen className="h-4 w-4" />
@@ -1412,7 +1431,10 @@ export const CipherKeysApp: React.FC<CipherKeysAppProps> = ({
                     />
                     <button
                       type="button"
-                      onClick={() => verifyFileInputRef.current?.click()}
+                      onClick={() => {
+                        notifyWebFileInputOpening();
+                        verifyFileInputRef.current?.click();
+                      }}
                       className="rounded-lg border border-cyan-400/40 bg-cyan-500/15 px-3 text-xs font-semibold text-cyan-200"
                     >
                       Elegir
@@ -2087,7 +2109,10 @@ export const CipherKeysApp: React.FC<CipherKeysAppProps> = ({
                   <button
                     type="button"
                     disabled={busy}
-                    onClick={() => qrFileInputRef.current?.click()}
+                    onClick={() => {
+                    notifyWebFileInputOpening();
+                    qrFileInputRef.current?.click();
+                  }}
                     className={`inline-flex items-center justify-center gap-1.5 border border-white/15 bg-white/5 px-3 text-slate-200 hover:border-cyan-400/40 ${btnPrimaryHeight}`}
                   >
                     <ImageIcon className="h-4 w-4" />
@@ -2127,7 +2152,10 @@ export const CipherKeysApp: React.FC<CipherKeysAppProps> = ({
                     />
                     <button
                       type="button"
-                      onClick={() => verifyFileInputRef.current?.click()}
+                      onClick={() => {
+                        notifyWebFileInputOpening();
+                        verifyFileInputRef.current?.click();
+                      }}
                       className="h-10 rounded-xl border border-emerald-400/40 bg-emerald-500/15 px-3 text-xs font-bold text-emerald-200"
                     >
                       Elegir
@@ -2471,7 +2499,7 @@ export const CipherKeysApp: React.FC<CipherKeysAppProps> = ({
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-[11px]">
                 <span className="inline-flex items-center gap-1.5 font-bold text-emerald-300">
                   <CheckCircle2 className="h-4 w-4" />
-                  CipherKeys v{appVersion} · {standalone ? "Standalone App · Synced with CipherOne v1.7.0" : "Módulo Integrado CipherOne v1.7.0"}
+                  CipherKeys v{appVersion} · {standalone ? "Standalone App" : "Módulo Integrado CipherOne"}
                 </span>
                 <span className="font-mono text-[10px] text-emerald-200/80">
                   Argon2id · XChaCha20-Poly1305 · Zero-Network
@@ -2656,7 +2684,10 @@ export const CipherKeysApp: React.FC<CipherKeysAppProps> = ({
               <div className="space-y-3">
                 <button
                   type="button"
-                  onClick={() => qrFileInputRef.current?.click()}
+                  onClick={() => {
+                    notifyWebFileInputOpening();
+                    qrFileInputRef.current?.click();
+                  }}
                   className="flex w-full items-center justify-center gap-2 rounded-2xl border border-dashed border-cyan-400/50 bg-cyan-500/10 px-4 py-4 text-xs font-bold text-cyan-200 hover:bg-cyan-500/20"
                 >
                   <ImageIcon className="h-5 w-5" />

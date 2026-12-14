@@ -24,6 +24,7 @@ serde_json.workspace = true
 tauri = { version = "2", features = [] }
 tauri-plugin-clipboard-manager = "2"
 tauri-plugin-dialog = "2"
+tauri-plugin-fs = "2"
 tokio = { version = "1", features = ["sync", "time", "rt-multi-thread", "macros"] }
 uuid.workspace = true
 zeroize.workspace = true

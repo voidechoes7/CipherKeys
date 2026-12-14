@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -15,6 +15,7 @@ use cipherkeys_core::{
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_fs::{FilePath, FsExt, OpenOptions};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -23,8 +24,112 @@ use crate::path_guard::{self, StagedFileGuard};
 const DEFAULT_AUTOLOCK_SECS: u64 = 180;
 const MAX_IMPORT_FILE_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB guard
 
+#[derive(Clone)]
+enum KeysVaultLocation {
+    FileSystem(PathBuf),
+    ContentUri(String),
+}
+
+impl KeysVaultLocation {
+    fn display_string(&self) -> String {
+        match self {
+            KeysVaultLocation::FileSystem(p) => p.to_string_lossy().into_owned(),
+            KeysVaultLocation::ContentUri(u) => u.clone(),
+        }
+    }
+
+    fn resolve(app: &AppHandle, path: Option<String>) -> Result<Self, String> {
+        match path {
+            Some(p) if !p.trim().is_empty() => {
+                let trimmed = p.trim();
+                if trimmed.contains('\0') {
+                    return Err("Path contains invalid NUL byte".to_string());
+                }
+                if trimmed.starts_with("content://") {
+                    let _ = tauri::Url::parse(trimmed)
+                        .map_err(|e| format!("Invalid Android content URI: {e}"))?;
+                    return Ok(KeysVaultLocation::ContentUri(trimmed.to_string()));
+                }
+                Ok(KeysVaultLocation::FileSystem(resolve_io_path(
+                    app, trimmed,
+                )?))
+            }
+            _ => Ok(KeysVaultLocation::FileSystem(
+                default_vault_dir(app).join("CipherKeys_Vault.ckeys"),
+            )),
+        }
+    }
+
+    fn read_bytes(&self, app: &AppHandle) -> Result<Vec<u8>, String> {
+        match self {
+            KeysVaultLocation::FileSystem(p) => {
+                let _guard = StagedFileGuard::for_path(p);
+                path_guard::reject_symlink(p)?;
+                let meta = fs::metadata(p).map_err(|_| "Vault file not found".to_string())?;
+                if meta.len() > MAX_IMPORT_FILE_BYTES {
+                    return Err("Vault file exceeds maximum allowed size".to_string());
+                }
+                fs::read(p).map_err(|e| format!("Failed to read vault: {e}"))
+            }
+            KeysVaultLocation::ContentUri(uri) => {
+                let url = tauri::Url::parse(uri)
+                    .map_err(|e| format!("Invalid Android content URI: {e}"))?;
+                let mut opts = OpenOptions::new();
+                opts.read(true);
+                let f = app
+                    .fs()
+                    .open(FilePath::Url(url), opts)
+                    .map_err(|e| format!("Failed to open Android SAF vault: {e}"))?;
+                let mut buf = Vec::new();
+                f.take(MAX_IMPORT_FILE_BYTES + 1)
+                    .read_to_end(&mut buf)
+                    .map_err(|e| format!("Failed to read Android SAF vault: {e}"))?;
+                if buf.len() as u64 > MAX_IMPORT_FILE_BYTES {
+                    return Err("Vault file exceeds maximum allowed size".to_string());
+                }
+                Ok(buf)
+            }
+        }
+    }
+
+    fn write_bytes(&self, app: &AppHandle, bytes: &[u8]) -> Result<(), String> {
+        match self {
+            KeysVaultLocation::FileSystem(p) => write_atomic(p, bytes),
+            KeysVaultLocation::ContentUri(uri) => {
+                let url = tauri::Url::parse(uri)
+                    .map_err(|e| format!("Invalid Android content URI: {e}"))?;
+                let mut opts = OpenOptions::new();
+                opts.write(true).truncate(true);
+                let mut f = app
+                    .fs()
+                    .open(FilePath::Url(url), opts)
+                    .map_err(|e| format!("Failed to open Android SAF vault for writing: {e}"))?;
+                f.write_all(bytes)
+                    .map_err(|e| format!("Failed to write Android SAF vault: {e}"))?;
+                f.flush()
+                    .map_err(|e| format!("Failed to flush Android SAF vault: {e}"))?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Returns true only when a non-empty valid `.ckeys` file exists at this location.
+    /// Empty 0-byte placeholders created by Android's `DocumentsContract.createDocument`
+    /// return `false` so New Vault creation stays in Create mode.
+    fn inspect_existing(&self, app: &AppHandle) -> (bool, Option<EncryptedVaultFile>) {
+        match self.read_bytes(app) {
+            Ok(raw) if !raw.is_empty() => {
+                let parsed = serde_json::from_slice::<EncryptedVaultFile>(&raw).ok();
+                (true, parsed)
+            }
+            _ => (false, None),
+        }
+    }
+}
+
 struct UnlockedKeysSession {
-    path: PathBuf,
+    app: AppHandle,
+    location: KeysVaultLocation,
     envelope: EncryptedVaultFile,
     dek: Zeroizing<[u8; 32]>,
     payload: VaultPayload,
@@ -95,10 +200,9 @@ pub fn spawn_keys_autolock_task(app: AppHandle, state: KeysSharedState) {
             if timeout > 0
                 && state.is_unlocked()
                 && state.idle_duration() >= Duration::from_secs(timeout)
+                && state.lock_and_zeroize()
             {
-                if state.lock_and_zeroize() {
-                    let _ = app.emit("keys:auto-locked", true);
-                }
+                let _ = app.emit("keys:auto-locked", true);
             }
         }
     });
@@ -203,11 +307,11 @@ fn decode_device_pepper(pepper_b64: Option<String>) -> Result<Option<Zeroizing<V
 }
 
 fn persist_session(session: &mut UnlockedKeysSession) -> Result<(), String> {
-    let next_env = reencrypt_payload_with_dek(&session.envelope, &*session.dek, &session.payload)
+    let next_env = reencrypt_payload_with_dek(&session.envelope, &session.dek, &session.payload)
         .map_err(|e| e.to_string())?;
     let bytes = serde_json::to_vec_pretty(&next_env)
         .map_err(|_| "Failed to serialize encrypted vault".to_string())?;
-    write_atomic(&session.path, &bytes)?;
+    session.location.write_bytes(&session.app, &bytes)?;
     session.envelope = next_env;
     Ok(())
 }
@@ -305,10 +409,7 @@ pub fn keys_vault_status(
     state: State<'_, KeysSharedState>,
     path: Option<String>,
 ) -> Result<KeysVaultStatus, String> {
-    let target = match path {
-        Some(p) if !p.trim().is_empty() => resolve_io_path(&app, &p)?,
-        _ => default_vault_dir(&app).join("CipherKeys_Vault.ckeys"),
-    };
+    let target = KeysVaultLocation::resolve(&app, path)?;
 
     let guard = state
         .session
@@ -319,7 +420,7 @@ pub fn keys_vault_status(
         return Ok(KeysVaultStatus {
             unlocked: true,
             vault_exists: true,
-            vault_path: sess.path.to_string_lossy().into_owned(),
+            vault_path: sess.location.display_string(),
             vault_name: Some(sess.payload.name.clone()),
             device_bound: sess.envelope.device_bound,
             kdf_summary: Some(format!(
@@ -335,27 +436,23 @@ pub fn keys_vault_status(
         });
     }
 
-    let exists = target.exists();
+    let (exists, parsed_env) = target.inspect_existing(&app);
     let mut device_bound = false;
     let mut kdf_summary = None;
-    if exists {
-        if let Ok(raw) = fs::read(&target) {
-            if let Ok(env) = serde_json::from_slice::<EncryptedVaultFile>(&raw) {
-                device_bound = env.device_bound;
-                kdf_summary = Some(format!(
-                    "Argon2id ({} MiB · t={} · p={})",
-                    env.kdf.m_cost_kib / 1024,
-                    env.kdf.t_cost,
-                    env.kdf.p_cost
-                ));
-            }
-        }
+    if let Some(env) = parsed_env {
+        device_bound = env.device_bound;
+        kdf_summary = Some(format!(
+            "Argon2id ({} MiB · t={} · p={})",
+            env.kdf.m_cost_kib / 1024,
+            env.kdf.t_cost,
+            env.kdf.p_cost
+        ));
     }
 
     Ok(KeysVaultStatus {
         unlocked: false,
         vault_exists: exists,
-        vault_path: target.to_string_lossy().into_owned(),
+        vault_path: target.display_string(),
         vault_name: None,
         device_bound,
         kdf_summary,
@@ -376,10 +473,7 @@ pub async fn keys_create_vault(
     profile: Option<KdfProfile>,
     device_pepper_b64: Option<String>,
 ) -> Result<KeysVaultStatus, String> {
-    let target = match path {
-        Some(p) if !p.trim().is_empty() => resolve_io_path(&app, &p)?,
-        _ => default_vault_dir(&app).join("CipherKeys_Vault.ckeys"),
-    };
+    let target = KeysVaultLocation::resolve(&app, path)?;
     let pepper = decode_device_pepper(device_pepper_b64)?;
     let vault_name = if name.trim().is_empty() {
         "CipherKeys Vault".to_string()
@@ -390,6 +484,7 @@ pub async fn keys_create_vault(
     let payload = VaultPayload::new(vault_name);
     let kdf_profile = profile.unwrap_or(KdfProfile::Standard);
     let target_clone = target.clone();
+    let app_clone = app.clone();
     let payload_clone = payload.clone();
 
     let (envelope, dek) = tauri::async_runtime::spawn_blocking(move || {
@@ -402,7 +497,7 @@ pub async fn keys_create_vault(
         .map_err(|e| e.to_string())?;
         let bytes = serde_json::to_vec_pretty(&envelope)
             .map_err(|_| "Failed to serialize new vault".to_string())?;
-        write_atomic(&target_clone, &bytes)?;
+        target_clone.write_bytes(&app_clone, &bytes)?;
         Ok::<_, String>((envelope, dek))
     })
     .await
@@ -414,14 +509,15 @@ pub async fn keys_create_vault(
             .lock()
             .map_err(|_| "State lock poisoned".to_string())?;
         *g = Some(UnlockedKeysSession {
-            path: target.clone(),
+            app: app.clone(),
+            location: target.clone(),
             envelope,
             dek,
             payload,
         });
     }
     state.touch();
-    keys_vault_status(app, state, Some(target.to_string_lossy().into_owned()))
+    keys_vault_status(app, state, Some(target.display_string()))
 }
 
 #[tauri::command]
@@ -432,22 +528,16 @@ pub async fn keys_unlock_vault(
     passphrase: String,
     device_pepper_b64: Option<String>,
 ) -> Result<KeysVaultStatus, String> {
-    let target = match path {
-        Some(p) if !p.trim().is_empty() => resolve_io_path(&app, &p)?,
-        _ => default_vault_dir(&app).join("CipherKeys_Vault.ckeys"),
-    };
+    let target = KeysVaultLocation::resolve(&app, path)?;
     let pepper = decode_device_pepper(device_pepper_b64)?;
     let target_clone = target.clone();
+    let app_clone = app.clone();
 
     let (envelope, payload, dek) = tauri::async_runtime::spawn_blocking(move || {
-        let _guard = StagedFileGuard::for_path(&target_clone);
-        path_guard::reject_symlink(&target_clone)?;
-
-        let meta = fs::metadata(&target_clone).map_err(|_| "Vault file not found".to_string())?;
-        if meta.len() > MAX_IMPORT_FILE_BYTES {
-            return Err("Vault file exceeds maximum allowed size".to_string());
+        let raw = target_clone.read_bytes(&app_clone)?;
+        if raw.is_empty() {
+            return Err("Vault file is empty — create a new vault first".to_string());
         }
-        let raw = fs::read(&target_clone).map_err(|e| format!("Failed to read vault: {e}"))?;
         let envelope: EncryptedVaultFile =
             serde_json::from_slice(&raw).map_err(|_| "Invalid .ckeys vault format".to_string())?;
 
@@ -468,14 +558,15 @@ pub async fn keys_unlock_vault(
             .lock()
             .map_err(|_| "State lock poisoned".to_string())?;
         *g = Some(UnlockedKeysSession {
-            path: target.clone(),
+            app: app.clone(),
+            location: target.clone(),
             envelope,
             dek,
             payload,
         });
     }
     state.touch();
-    keys_vault_status(app, state, Some(target.to_string_lossy().into_owned()))
+    keys_vault_status(app, state, Some(target.display_string()))
 }
 
 #[tauri::command]
@@ -556,7 +647,7 @@ pub fn keys_change_passphrase(
 
     let bytes = serde_json::to_vec_pretty(&next_env)
         .map_err(|_| "Failed to serialize rotated vault".to_string())?;
-    write_atomic(&sess.path, &bytes)?;
+    sess.location.write_bytes(&sess.app, &bytes)?;
     sess.envelope = next_env;
     sess.dek = next_dek;
     state.touch();

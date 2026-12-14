@@ -1,8 +1,10 @@
 package com.voidechoes7.cipherkeys
 
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.provider.DocumentsContract
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
@@ -10,6 +12,7 @@ import android.view.WindowManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import androidx.activity.result.contract.ActivityResultContracts
+import org.json.JSONObject
 import java.security.KeyStore
 import java.security.SecureRandom
 import java.util.concurrent.CountDownLatch
@@ -23,6 +26,8 @@ class MainActivity : TauriActivity() {
   private var appWebView: WebView? = null
   @Volatile
   private var pendingExportContent: String? = null
+  @Volatile
+  private var pendingCreateFileName: String = "CipherKeys_Vault.ckeys"
 
   private val createBackupLauncher = registerForActivityResult(
     ActivityResultContracts.CreateDocument("application/json")
@@ -37,6 +42,52 @@ class MainActivity : TauriActivity() {
       }
     } catch (_: Exception) {
       // Handled gracefully; local encrypted copy is already saved inside app exports.
+    }
+  }
+
+  private val openDocumentTreeLauncher = registerForActivityResult(
+    ActivityResultContracts.OpenDocumentTree()
+  ) { treeUri: Uri? ->
+    if (treeUri == null) {
+      dispatchFolderPicked(null, null)
+      return@registerForActivityResult
+    }
+    try {
+      val takeFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+      try {
+        contentResolver.takePersistableUriPermission(treeUri, takeFlags)
+      } catch (_: Exception) {
+        // Non-persistable providers still grant transient permission for the session.
+      }
+      val treeDocId = DocumentsContract.getTreeDocumentId(treeUri)
+      val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, treeDocId)
+      val fileName = pendingCreateFileName.ifBlank { "CipherKeys_Vault.ckeys" }
+      val createdUri = DocumentsContract.createDocument(
+        contentResolver,
+        parentDocUri,
+        "application/octet-stream",
+        fileName
+      )
+      if (createdUri != null) {
+        dispatchFolderPicked(createdUri.toString(), null)
+      } else {
+        dispatchFolderPicked(null, "No se pudo crear el archivo en la carpeta seleccionada.")
+      }
+    } catch (e: Exception) {
+      dispatchFolderPicked(null, e.message ?: "Error al seleccionar carpeta en Android.")
+    }
+  }
+
+  private fun dispatchFolderPicked(path: String?, error: String?) {
+    val payload = JSONObject().apply {
+      put("path", path ?: JSONObject.NULL)
+      put("error", error ?: JSONObject.NULL)
+    }.toString()
+    runOnUiThread {
+      appWebView?.evaluateJavascript(
+        "window.dispatchEvent(new CustomEvent('cipherpass-native-folder-picked', { detail: $payload }));",
+        null
+      )
     }
   }
 
@@ -186,6 +237,29 @@ class MainActivity : TauriActivity() {
         true
       } catch (_: Exception) {
         pendingExportContent = null
+        false
+      }
+    }
+
+    @JavascriptInterface
+    fun pickNativeFolder(defaultFileName: String): Boolean {
+      return try {
+        val cleanName = defaultFileName
+          .trim()
+          .replace("/", "_")
+          .replace("\\", "_")
+          .take(120)
+          .ifEmpty { "CipherKeys_Vault.ckeys" }
+        pendingCreateFileName = cleanName
+        runOnUiThread {
+          if (!isTrustedWebViewOrigin(appWebView?.url)) {
+            dispatchFolderPicked(null, "Origen no confiable.")
+            return@runOnUiThread
+          }
+          openDocumentTreeLauncher.launch(null)
+        }
+        true
+      } catch (_: Exception) {
         false
       }
     }

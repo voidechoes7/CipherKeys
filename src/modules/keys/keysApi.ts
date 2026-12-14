@@ -330,36 +330,68 @@ export async function keysVerifyBackupFile(params: {
   });
 }
 
+function runWithOverlayGuard<T>(fn: () => Promise<T>): Promise<T> {
+  const guard =
+    typeof window !== "undefined"
+      ? (
+          window as unknown as {
+            __cipheroneOverlayGuard?: { begin: () => void; end: (graceMs?: number) => void };
+          }
+        ).__cipheroneOverlayGuard
+      : undefined;
+  guard?.begin();
+  return fn().finally(() => {
+    guard?.end(1800);
+  });
+}
+
+export function notifyWebFileInputOpening(): void {
+  if (typeof window === "undefined") return;
+  const guard = (
+    window as unknown as {
+      __cipheroneOverlayGuard?: { beginWebFileInput: () => void };
+    }
+  ).__cipheroneOverlayGuard;
+  guard?.beginWebFileInput();
+}
+
 export async function pickBackupOrVaultFile(allowIosNative = true): Promise<string | null> {
   if (!isTauriRuntime()) return null;
-  const isIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent);
-  if (isIOS && allowIosNative) {
-    try {
-      const files = await invoke<string[]>("cipherone_pick_ios_files", { multiple: false });
-      if (files && files.length > 0) return files[0];
-      return null;
-    } catch {
-      // Fallback to tauri-plugin-dialog below (e.g. inside standalone CipherKeys)
+  return runWithOverlayGuard(async () => {
+    const isIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent);
+    if (isIOS && allowIosNative) {
+      try {
+        const files = await invoke<string[]>("cipherone_pick_ios_files", { multiple: false });
+        if (files && files.length > 0) return files[0];
+        return null;
+      } catch {
+        // Fallback to tauri-plugin-dialog below (e.g. inside standalone CipherKeys)
+      }
     }
-  }
-  const { open } = await import("@tauri-apps/plugin-dialog");
-  const selected = await open({
-    multiple: false,
-    directory: false,
-    filters: [
-      {
-        name: "CipherKeys / Aegis / 2FAS Backups",
-        extensions: ["ckeys", "json", "2fas", "txt"],
-      },
-    ],
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+    const selected = await open({
+      multiple: false,
+      directory: false,
+      ...(isMobile
+        ? {}
+        : {
+            filters: [
+              {
+                name: "CipherKeys / Aegis / 2FAS Backups",
+                extensions: ["ckeys", "json", "2fas", "txt"],
+              },
+            ],
+          }),
+    });
+    return typeof selected === "string" ? selected : null;
   });
-  return typeof selected === "string" ? selected : null;
 }
 
 /**
  * Picks a destination FOLDER where a new `.ckeys` vault file will be created,
  * returning the full target file path `<folder>/<cleanFileName>`.
- * Works on iOS (`cipherone_pick_ios_folder`), Android (`CipherPassAndroid.pickNativeFolder`),
+ * Works on iOS (`cipherone_pick_ios_folder`), Android (`pickNativeFolder` via OpenDocumentTree),
  * and Desktop (`@tauri-apps/plugin-dialog` directory mode).
  */
 export async function pickVaultFolder(
@@ -367,89 +399,97 @@ export async function pickVaultFolder(
   allowIosNative = true
 ): Promise<string | null> {
   if (!isTauriRuntime()) return null;
-  const rawName = (defaultFileName || "CipherKeys_Vault")
-    .trim()
-    .replace(/[/\\:*?"<>|]/g, "_")
-    .replace(/\s+/g, "_")
-    .slice(0, 80);
-  const cleanName = rawName.toLowerCase().endsWith(".ckeys")
-    ? rawName
-    : `${rawName || "CipherKeys_Vault"}.ckeys`;
+  return runWithOverlayGuard(async () => {
+    const rawName = (defaultFileName || "CipherKeys_Vault")
+      .trim()
+      .replace(/[/\\:*?"<>|]/g, "_")
+      .replace(/\s+/g, "_")
+      .slice(0, 80);
+    const cleanName = rawName.toLowerCase().endsWith(".ckeys")
+      ? rawName
+      : `${rawName || "CipherKeys_Vault"}.ckeys`;
 
-  const isIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent);
-  const isAndroid = /Android/i.test(navigator.userAgent);
+    const isIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent);
+    const isAndroid = /Android/i.test(navigator.userAgent);
 
-  if (isIOS && allowIosNative) {
-    try {
-      const folder = await invoke<string | null>("cipherone_pick_ios_folder");
-      if (!folder) return null;
-      return `${folder.replace(/\/+$/, "")}/${cleanName}`;
-    } catch {
-      // Fallback below
-    }
-  }
-
-  if (isAndroid) {
-    const bridge = (
-      window as unknown as {
-        CipherPassAndroid?: { pickNativeFolder?: (name: string) => boolean };
+    if (isIOS && allowIosNative) {
+      try {
+        const folder = await invoke<string | null>("cipherone_pick_ios_folder");
+        if (!folder) return null;
+        return `${folder.replace(/\/+$/, "")}/${cleanName}`;
+      } catch {
+        // Fallback below
       }
-    ).CipherPassAndroid;
-    if (bridge?.pickNativeFolder) {
-      return await new Promise<string | null>((resolve, reject) => {
-        const onPicked = (ev: Event) => {
-          window.removeEventListener("cipherpass-native-folder-picked", onPicked);
-          const detail = (ev as CustomEvent<{ path?: string | null; error?: string | null }>).detail;
-          if (detail?.error) {
-            reject(new Error(detail.error));
-          } else {
-            resolve(detail?.path ?? null);
-          }
-        };
-        window.addEventListener("cipherpass-native-folder-picked", onPicked, { once: true });
-        const launched = bridge.pickNativeFolder?.(cleanName);
-        if (!launched) {
-          window.removeEventListener("cipherpass-native-folder-picked", onPicked);
-          resolve(null);
-        }
-      });
     }
-  }
 
-  const { open } = await import("@tauri-apps/plugin-dialog");
-  const selected = await open({
-    multiple: false,
-    directory: true,
+    if (isAndroid) {
+      const w = window as unknown as {
+        CipherPassAndroid?: { pickNativeFolder?: (name: string) => boolean };
+        CipherKeysKeystore?: { pickNativeFolder?: (name: string) => boolean };
+      };
+      const bridge = w.CipherPassAndroid?.pickNativeFolder
+        ? w.CipherPassAndroid
+        : w.CipherKeysKeystore?.pickNativeFolder
+          ? w.CipherKeysKeystore
+          : null;
+      if (bridge?.pickNativeFolder) {
+        return await new Promise<string | null>((resolve, reject) => {
+          const onPicked = (ev: Event) => {
+            window.removeEventListener("cipherpass-native-folder-picked", onPicked);
+            const detail = (ev as CustomEvent<{ path?: string | null; error?: string | null }>).detail;
+            if (detail?.error) {
+              reject(new Error(detail.error));
+            } else {
+              resolve(detail?.path ?? null);
+            }
+          };
+          window.addEventListener("cipherpass-native-folder-picked", onPicked, { once: true });
+          const launched = bridge.pickNativeFolder!(cleanName);
+          if (!launched) {
+            window.removeEventListener("cipherpass-native-folder-picked", onPicked);
+            resolve(null);
+          }
+        });
+      }
+    }
+
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const selected = await open({
+      multiple: false,
+      directory: true,
+    });
+    if (typeof selected === "string" && selected.trim()) {
+      const sep = selected.includes("\\") ? "\\" : "/";
+      return `${selected.replace(/[\\/]+$/, "")}${sep}${cleanName}`;
+    }
+    return null;
   });
-  if (typeof selected === "string" && selected.trim()) {
-    const sep = selected.includes("\\") ? "\\" : "/";
-    return `${selected.replace(/[\\/]+$/, "")}${sep}${cleanName}`;
-  }
-  return null;
 }
 
 export async function pickSaveBackupPath(defaultFileName: string): Promise<string | null> {
   if (!isTauriRuntime()) return null;
-  const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
-  if (isMobile) {
-    // On mobile, let Rust save cleanly into Documents/CipherKeys or Downloads/CipherKeys
-    return null;
-  }
-  try {
-    const { save } = await import("@tauri-apps/plugin-dialog");
-    const chosen = await save({
-      defaultPath: defaultFileName,
-      filters: [
-        {
-          name: "Encrypted Backup",
-          extensions: defaultFileName.endsWith(".json") ? ["json"] : ["ckeys"],
-        },
-      ],
-    });
-    return chosen ?? null;
-  } catch {
-    return null;
-  }
+  return runWithOverlayGuard(async () => {
+    const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+    if (isMobile) {
+      // On mobile, let Rust save cleanly into Documents/CipherKeys or Downloads/CipherKeys
+      return null;
+    }
+    try {
+      const { save } = await import("@tauri-apps/plugin-dialog");
+      const chosen = await save({
+        defaultPath: defaultFileName,
+        filters: [
+          {
+            name: "Encrypted Backup",
+            extensions: defaultFileName.endsWith(".json") ? ["json"] : ["ckeys"],
+          },
+        ],
+      });
+      return chosen ?? null;
+    } catch {
+      return null;
+    }
+  });
 }
 
 export async function copySecretClipboard(text: string): Promise<void> {
